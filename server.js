@@ -1562,7 +1562,7 @@ app.get('/api/docker/containers', async (req, res) => {
   res.json({ available, error,
     containers: containers.slice(0, 300).map(c => {
       const labels = labelsObject(c.Labels);
-      return { name: containerNames(c)[0] || '', status: getContainerStatus(c),
+      return { id: c.ID || '', name: containerNames(c)[0] || '', status: getContainerStatus(c),
         project: labels['com.docker.compose.project'] || null,
         service: labels['com.docker.compose.service'] || null,
         image: c.Image || null };
@@ -2993,6 +2993,11 @@ app.post('/api/system/restart-all', (req, res) => {
   streamCommand(res, `${DOCKER} compose -f ${shQuote(MAIN_COMPOSE)} restart 2>&1`, 'restart-all', 300000);
 });
 
+require('./maintenance').register(app, {
+  DOCKER, mainCompose: () => MAIN_COMPOSE, execCmd, hostExec, shQuote,
+  getDockerStatus, queryDockerContainers, streamCommand,
+});
+
 // ─── Service transfer engine (driven only by the hub) ────────────────────────
 transferHooks = require('./transfer-agent').register(app, {
   get SERVER_ROOT() { return SERVER_ROOT; },
@@ -3094,13 +3099,15 @@ wss.on('connection', (ws, req) => {
     const shell = process.platform === 'win32'
       ? 'powershell.exe'
       : (fsSync.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh');
+    const shellArgs = process.platform === 'win32' ? []
+      : shell === '/bin/bash' ? ['--rcfile', path.join(__dirname, 'terminal.bashrc'), '-i'] : ['-i'];
     let proc;
     try {
-      proc = pty.spawn(shell, process.platform === 'win32' ? [] : ['-l'], {
+      proc = pty.spawn(shell, shellArgs, {
         name: 'xterm-256color',
         cols: pendingSize?.cols || 80,
         rows: pendingSize?.rows || 24,
-        cwd:  fsSync.existsSync(SERVER_ROOT) ? SERVER_ROOT : process.cwd(),
+        cwd:  process.platform === 'win32' ? process.cwd() : '/',
         env:  { ...process.env, TERM: 'xterm-256color' },
       });
     } catch (err) {

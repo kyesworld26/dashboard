@@ -48,9 +48,9 @@ function parseMountInfo(text) {
 }
 
 let mountCache = { at: 0, list: [] };
-function mounts() {
+function mounts(fresh = false) {
   if (IS_WIN) return [];
-  if (Date.now() - mountCache.at < 10_000) return mountCache.list;
+  if (!fresh && Date.now() - mountCache.at < 10_000) return mountCache.list;
   let text = '';
   try { text = fsSync.readFileSync('/proc/self/mountinfo', 'utf-8'); }
   catch { try { text = fsSync.readFileSync('/proc/mounts', 'utf-8'); } catch {} }
@@ -126,8 +126,25 @@ async function listDirectory(dir, { agentDataDir = null } = {}) {
 function roots() {
   if (!IS_WIN) return ['/'];
   const out = [];
-  for (const l of 'CDEFGHIJKLMNOPQRSTUVWXYZ') { try { fsSync.accessSync(`${l}:\\`); out.push(`${l}:\\`); } catch {} }
+  for (const l of 'CABDEFGHIJKLMNOPQRSTUVWXYZ') { try { fsSync.accessSync(`${l}:\\`); out.push(`${l}:\\`); } catch {} }
   return out;
+}
+
+// A directory left behind after a removable drive is unplugged must not be
+// mistaken for the drive's contents on the next scheduled backup.
+function sourceMountPresent(p, mountList = mounts(true)) {
+  if (IS_WIN) return fsSync.existsSync(path.parse(p).root);
+  if (!/^\/(mnt|media)(\/|$)|^\/run\/media(\/|$)/.test(p)) return true;
+  return mountList.some(m => m.mountPoint !== '/' && classifyMount(m) !== 'virtual' && isInside(p, m.mountPoint));
+}
+
+function mountedDiskForPath(p, mountList = mounts(true)) {
+  if (typeof p !== 'string' || !p.startsWith('/')) return null;
+  return mountList.filter(m => {
+    if (m.mountPoint === '/' || classifyMount(m) !== 'disk') return false;
+    const rel = path.posix.relative(m.mountPoint, p);
+    return rel === '' || (rel !== '..' && !rel.startsWith('../') && !path.posix.isAbsolute(rel));
+  }).sort((a, b) => b.mountPoint.length - a.mountPoint.length)[0] || null;
 }
 
 async function diskSpace(p) {
@@ -292,6 +309,6 @@ function restoreDatabase(ctx, { container, engine, input, signal }) {
 }
 
 module.exports = {
-  parseMountInfo, mounts, classifyMount, autoExcludedMounts, listDirectory, roots, diskSpace, isInside,
+  parseMountInfo, mounts, classifyMount, autoExcludedMounts, listDirectory, roots, sourceMountPresent, mountedDiskForPath, diskSpace, isInside,
   dockerTools, detectDbEngine, dumpDatabase, restoreDatabase, DUMP, RESTORE, SYSTEM_EXCLUDES, VIRTUAL_FS, NETWORK_FS, CONTAINER_RE,
 };

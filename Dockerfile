@@ -10,7 +10,7 @@ RUN apk add --no-cache docker-cli docker-cli-compose bash restic rclone openssl
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
-COPY check.js link.js server.js transfer-agent.js tunnel.js backup-*.js ./
+COPY check.js link.js maintenance.js network.js server.js terminal.bashrc transfer-agent.js tunnel.js backup-*.js ./
 RUN node check.js
 
 CMD ["node", "tunnel.js"]

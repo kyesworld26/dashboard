@@ -22,6 +22,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { DEST_TYPES } = require('./backup-model');
+const backupRoute = require('./backup-route');
+const backupFs = require('./backup-fs');
 
 const IS_WIN = process.platform === 'win32';
 const MIN_RESTIC = [0, 17, 0];
@@ -111,7 +113,8 @@ function classify(code, text) {
   if (code === 12 || /wrong password or no key found/i.test(t)) return { kind: 'repo_password', retryable: false, message: 'The repository password (encryption key) is wrong for this repository.' };
   if (code === 10 || /repository does not exist|Is there a repository at the following location/i.test(t)) return { kind: 'repo_missing', retryable: false, message: 'No backup repository exists at this location yet.' };
   if (code === 11 || /unable to create lock|repository is already locked/i.test(t)) return { kind: 'locked', retryable: true, message: 'The repository is locked by another operation.' };
-  if (code === 130 || /signal interrupt|context canceled/i.test(t)) return { kind: 'cancelled', retryable: false, message: 'The operation was cancelled.' };
+  if (code === 130 || /signal interrupt/i.test(t)) return { kind: 'cancelled', retryable: false, message: 'The operation was cancelled.' };
+  if (/context canceled/i.test(t)) return { kind: 'network', retryable: true, message: 'The storage request was interrupted.' };
   if (/no space left on device|ENOSPC|disk quota exceeded/i.test(t)) return { kind: 'disk_full', retryable: false, message: 'There is not enough disk space on this server.' };
   if (/insufficient storage|quota ?exceeded|storage quota|\b507\b|InsufficientStorage|over quota|storage is full/i.test(t)) return { kind: 'storage_full', retryable: false, message: 'The storage provider reports that the account is full.' };
   if (/invalid_grant|token.*(expired|revoked)|couldn't fetch token|refresh token|unauthorized_client|AADSTS\d+/i.test(t)) return { kind: 'auth_expired', retryable: false, message: 'The cloud authorisation has expired or was revoked. Reconnect the account.' };
@@ -394,14 +397,12 @@ function bandwidthArgs(dest, settings) {
 // Mounted-drive safety: a destination on an external drive must never be
 // written to the root filesystem when the drive is not mounted.
 function assertMounted(p) {
-  if (IS_WIN) return;
-  let st, parent;
-  try { st = fsSync.statSync(p); parent = fsSync.statSync(path.dirname(p)); }
-  catch { throw new EngineError(`The drive mount point ${p} does not exist. Is the drive connected and mounted?`, { status: 409, kind: 'not_mounted' }); }
-  if (!st.isDirectory()) throw new EngineError(`${p} is not a directory.`, { status: 409, kind: 'not_mounted' });
-  if (st.dev === parent.dev && st.ino !== parent.ino) {
-    throw new EngineError(`Nothing is mounted at ${p}. Connect and mount the drive, then try again.`, { status: 409, kind: 'not_mounted' });
+  if (IS_WIN) {
+    const root = path.parse(p).root;
+    if (!root || !fsSync.existsSync(root)) throw new EngineError(`The drive containing ${p} is not connected.`, { status: 409, kind: 'not_mounted' });
+    return;
   }
+  if (!backupFs.mountedDiskForPath(p)) throw new EngineError(`No drive is mounted for ${p}. Connect and mount the drive, then try again.`, { status: 409, kind: 'not_mounted' });
 }
 
 class Engine {
@@ -422,12 +423,15 @@ class Engine {
     const repoPassword = password !== undefined ? password : secrets.repoPassword;
     const tmp = tempArea(this.link.tmpDir);
     const secretValues = collectSecretValues(secrets, repoPassword);
-    const redact = redactor(secretValues);
+    let redact = redactor(secretValues);
     const env = minimalEnv({ RESTIC_CACHE_DIR: this.link.cacheDir, RESTIC_PROGRESS_FPS: '1' });
     if (repoPassword) env.RESTIC_PASSWORD = repoPassword;
     const globalArgs = [...bandwidthArgs(dest, this.settings)];
     let rcloneConfigFile = null;
     let remote = null;
+    let proxy = null;
+    let directRoute = null;
+    let rcloneCaFile = null;
     const originalToken = override ? null : (secrets.token || null);
     try {
       if (engineKind === 'local') {
@@ -452,14 +456,33 @@ class Engine {
         globalArgs.push('-o', `rclone.program=${/\s/.test(program) ? `"${program}"` : program}`);
         globalArgs.push('-o', `rclone.args=serve restic --stdio --b2-hard-delete --contimeout ${timeout}s --timeout ${Math.max(60, timeout * 4)}s --low-level-retries ${Math.max(1, retries)}`);
       }
+      directRoute = await backupRoute.resolveRoute(dest);
+      if (directRoute?.kind === 'direct') {
+        const target = { [`${directRoute.host}:${directRoute.port}`]: { address: directRoute.address, port: directRoute.targetPort } };
+        proxy = await backupRoute.startProxy(target, { strict: directRoute.mode === 'local' });
+        secretValues.push(proxy.password);
+        redact = redactor(secretValues);
+        env.HTTPS_PROXY = proxy.url;
+        env.HTTP_PROXY = proxy.url;
+        env.NO_PROXY = '';
+        if (directRoute.mode === 'local') {
+          rcloneCaFile = process.env.AGENT_BACKUP_LOCAL_CA_FILE || null;
+          if (engineKind === 'rest' && rcloneCaFile) globalArgs.push('--cacert', rcloneCaFile);
+          if (engineKind === 'rclone' && rcloneCaFile) {
+            const i = globalArgs.findIndex(x => x.startsWith('rclone.args='));
+            if (i >= 0) globalArgs[i] = globalArgs[i].replace('rclone.args=', `rclone.args=--ca-cert "${rcloneCaFile}" `);
+          }
+        }
+      }
       const ctx = {
-        dest, env, globalArgs, redact, tools, tmp, repoPassword, secretValues,
+        dest, env, globalArgs, redact, tools, tmp, repoPassword, secretValues, directRoute, rcloneCaFile,
         rcloneConfigFile, remotePath: remote ? remote.remotePath : null,
         restic: (args, opts = {}) => this.restic(ctx, args, opts),
         rclone: (args, opts = {}) => this.rclone(ctx, args, opts),
       };
       return await fn(ctx);
     } finally {
+      if (proxy) proxy.close();
       if (rcloneConfigFile && originalToken) await this.persistRefreshedToken(dest, rcloneConfigFile, originalToken).catch(() => {});
       await tmp.cleanup();
     }
@@ -492,7 +515,7 @@ class Engine {
   rclone(ctx, args, opts = {}) {
     if (!ctx.rcloneConfigFile) throw new EngineError('This storage type is not reached through rclone.', { status: 500 });
     const timeout = ctx.dest.options?.connectTimeoutSec || 30;
-    return runProcess(ctx.tools.rclone.path, [...args, '--contimeout', `${timeout}s`, '--timeout', `${Math.max(60, timeout * 2)}s`, '--low-level-retries', '2', '--retries', '1'], {
+    return runProcess(ctx.tools.rclone.path, [...args, ...(ctx.rcloneCaFile ? ['--ca-cert', ctx.rcloneCaFile] : []), '--contimeout', `${timeout}s`, '--timeout', `${Math.max(60, timeout * 2)}s`, '--low-level-retries', '2', '--retries', '1'], {
       env: { ...ctx.env, RCLONE_CONFIG: ctx.rcloneConfigFile }, redact: ctx.redact, timeoutMs: (timeout + 30) * 1000, ...opts,
     });
   }

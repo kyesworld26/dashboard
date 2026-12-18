@@ -13,10 +13,10 @@ const crypto = require('crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const FILES = [
-  'backup-agent.js', 'backup-cron.js', 'backup-engine.js', 'backup-fs.js', 'backup-keys.js', 'backup-model.js',
+  'backup-agent.js', 'backup-cron.js', 'backup-engine.js', 'backup-fs.js', 'backup-keys.js', 'backup-model.js', 'backup-route.js',
   'backup-receiver.js', 'backup-runner.js', 'backup-scheduler.js', 'backup-store.js',
-  'check.js', 'install-host.sh', 'link.js', 'network.js', 'package-lock.json', 'package.json',
-  'server.js', 'transfer-agent.js', 'tunnel.js', 'uninstall-host.sh', 'update-host.sh',
+  'check.js', 'install-host.sh', 'link.js', 'maintenance.js', 'network.js', 'package-lock.json', 'package.json',
+  'server.js', 'terminal.bashrc', 'transfer-agent.js', 'tunnel.js', 'uninstall-host.sh', 'update-host.sh',
 ];
 
 function normalized(file) {

@@ -14,6 +14,7 @@ const { spawn } = require('child_process');
 const WebSocket = require('ws');
 const YAML = require('yaml');
 const { checkHubUrl } = require('../tunnel');
+const { parsePackageUpdates } = require('../maintenance');
 
 const AGENT = path.resolve(__dirname, '..');
 const FAKE = path.join(__dirname, 'fixtures', 'fake-docker.js');
@@ -28,6 +29,7 @@ function env(root, port, extra = {}) {
     AGENT_DOCKER_BIN: `"${process.execPath}" "${FAKE}"`, FAKE_DOCKER_STATE: path.join(root, 'docker'),
     HOME: path.join(root, 'home'), USERPROFILE: path.join(root, 'home'), NODE_OPTIONS: `--require "${GUARD}"`,
     STATS_SAMPLE_MS: '3600000', PATH: process.env.PATH, ...extra,
+    AGENT_DISABLE_REMOTE_UPDATE_CHECK: 'true',
   };
   for (const k of ['SystemRoot', 'windir', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP']) if (process.env[k]) e[k] = process.env[k];
   return e;
@@ -111,6 +113,32 @@ test('every request needs the per-boot token, a loopback Host and no browser Ori
   assert.equal((await req('POST', '/api/system/prune', { token: null })).status, 401, 'no unauthenticated side effects');
   assert.ok(!calls().some(c => c.startsWith('system prune')));
   assert.equal((await req('GET', '/api/services')).status, 200);
+});
+
+test('maintenance reads are bounded and package actions are unavailable outside a native Linux host', async () => {
+  const checks = await req('GET', '/api/maintenance/checks');
+  assert.equal(checks.status, 200);
+  assert.deepEqual(checks.json.checks.map(c => c.id), ['docker', 'compose', 'disk']);
+  const updates = await req('GET', '/api/maintenance/updates');
+  assert.equal(updates.status, 200);
+  assert.equal(typeof updates.json.agentVersion, 'string');
+  assert.equal(updates.json.latestRev, null, 'tests never call the remote repository');
+  const logs = await req('GET', '/api/maintenance/logs?source=containers&tail=999999');
+  assert.equal(logs.status, 200);
+  assert.equal(typeof logs.json.output, 'string');
+  assert.equal((await req('GET', '/api/maintenance/logs?source=not-a-container')).status, 404);
+  if (process.platform !== 'linux' || fs.existsSync('/.dockerenv')) {
+    assert.equal((await req('POST', '/api/maintenance/updates/upgrade')).status, 501);
+  }
+});
+
+test('package update output is parsed for APT and DNF hosts', () => {
+  assert.deepEqual(parsePackageUpdates('Listing...\nbase-files/stable 12.4 amd64 [upgradable from: 12.3]', 'apt'),
+    [{ name: 'base-files', available: '12.4', installed: '12.3' }]);
+  assert.deepEqual(parsePackageUpdates('Available upgrades\nImageMagick.x86_64 1:7.1.2-2.fc45 updates\npython3-foo.noarch 2.0 updates', 'dnf'), [
+    { name: 'ImageMagick.x86_64', available: '1:7.1.2-2.fc45', installed: null },
+    { name: 'python3-foo.noarch', available: '2.0', installed: null },
+  ]);
 });
 
 test('reporter email settings are per-server and never reveal the API key', async () => {

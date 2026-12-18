@@ -81,6 +81,30 @@ function historyLog(log = []) {
   return log.filter(e => e.level !== 'progress' || progress.has(e)).slice(-60);
 }
 
+function checkFailureMessage(stderrTail, code) {
+  const parsed = [], plain = [];
+  for (const line of String(stderrTail || '').split('\n').map(s => s.trim()).filter(Boolean)) {
+    try { parsed.push(JSON.parse(line)); } catch { plain.push(line); }
+  }
+  const errors = parsed.filter(x => x?.message_type === 'error' && !/^rclone:.*NOTICE:/s.test(x.message || '')).map(x => x.message);
+  const exit = parsed.filter(x => x?.message_type === 'exit_error').map(x => x.message).at(-1);
+  return [...errors.slice(-2), exit, ...plain.slice(-1)].filter(Boolean).join(' — ').replace(/\s+/g, ' ').slice(0, 500) || `check exited with code ${code}`;
+}
+
+// First try without waiting. A crashed process can leave an exclusive lock
+// that would otherwise delay verification for five minutes and then fail.
+// Default `restic unlock` removes only locks it judges stale; a live lock
+// remains and the second check waits for it as before.
+async function runRepositoryCheck(rctx, args, opts = {}) {
+  const run = retry => rctx.restic(['check', '--retry-lock', retry, ...args], opts);
+  let result = await run('0s');
+  if (result.code !== 11 || opts.signal?.aborted) return result;
+  const unlock = await rctx.restic(['unlock'], { limits: false, timeoutMs: 120_000, signal: opts.signal });
+  if (unlock.code !== 0 || opts.signal?.aborted) return result;
+  result = await run('5m');
+  return result;
+}
+
 function fmtBytes(b) {
   if (b == null || !Number.isFinite(Number(b))) return '?';
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -441,6 +465,7 @@ class LinkRuntime {
 
     try {
       await this.engine().withRepo(dest, async rctx => {
+        if (rctx.directRoute) add('Route', true, require('./backup-route').describeRoute(rctx.directRoute));
         if (kind === 'local') {
           const p = dest.config.path;
           await fs.mkdir(p, { recursive: true, mode: 0o700 });
@@ -735,6 +760,10 @@ class LinkRuntime {
   async buildSources(job, signal, op) {
     const paths = [];
     const warnings = [];
+    for (const p of job.sources.paths) {
+      if (!fsSync.existsSync(p)) throw new OpError(`Selected source ${p} is unavailable. Connect the drive or restore the mount before backing up.`, 409, { kind: 'source_missing' });
+      if (!bfs.sourceMountPresent(p)) throw new OpError(`Selected source ${p} is not on a mounted drive. Connect and mount it before backing up.`, 409, { kind: 'not_mounted' });
+    }
     if (job.sources.entireFilesystem) paths.push(IS_WIN ? 'C:\\' : '/');
     for (const p of job.sources.paths) paths.push(p);
     if (job.sources.volumes.length) {
@@ -937,6 +966,7 @@ class LinkRuntime {
 
               op.phase = `Verifying the restore point on ${dest.name}`;
               op.cancellable = true;
+              if (op.progress) op.progress = { ...op.progress, finishing: false, percent: null, bytesPerSec: null, etaSec: null };
               result.verification = await this.verifyRun(rctx, dest, summary.snapshot_id, runId, job.method, signal);
               if (result.verification.status === 'passed') this.note(op, `Restore point ${summary.snapshot_id.slice(0, 8)} on ${dest.name} verified (${job.method.verify} check passed).`);
               else this.note(op, `Restore point ${summary.snapshot_id.slice(0, 8)} on ${dest.name} failed verification: ${result.verification.message}`, 'error');
@@ -998,15 +1028,15 @@ class LinkRuntime {
   // structure and that every blob of the snapshot is indexed; "sample" and
   // "full" additionally read back and authenticate (part of) its data.
   async verifyRun(rctx, dest, snapshotId, runId, method, signal) {
-    const args = ['check', '--retry-lock', '5m', '--tag', `run:${runId}`];
+    const args = ['--tag', `run:${runId}`];
     if (method.verify === 'sample') args.push(`--read-data-subset=${method.samplePercent}%`);
     if (method.verify === 'full') args.push('--read-data');
     let summary = null;
-    const r = await rctx.restic([...args, '--json'], { signal, onLine: o => { if (o && o.message_type === 'summary') summary = o; } });
+    const r = await runRepositoryCheck(rctx, [...args, '--json'], { signal, onLine: o => { if (o && o.message_type === 'summary') summary = o; } });
     const passed = r.code === 0 && (!summary || !summary.num_errors);
     const verification = {
       status: passed ? 'passed' : 'failed', mode: method.verify, at: nowIso(),
-      message: passed ? 'Integrity check passed.' : rctx.redact(r.stderrTail).split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300) || `check exited with code ${r.code}`,
+      message: passed ? 'Integrity check passed.' : checkFailureMessage(rctx.redact(r.stderrTail), r.code),
     };
     if (signal && signal.aborted) throw new OpError('Cancelled.', 409, { kind: 'cancelled' });
     this.link.snapshotMeta[dest.id] = this.link.snapshotMeta[dest.id] || {};
@@ -1219,15 +1249,15 @@ class LinkRuntime {
       o.phase = `Checking ${dest.name}`;
       const res = await this.engine().withRepo(dest, async rctx => {
         await this.maybeUnlock(rctx);
-        const args = ['check', '--retry-lock', '5m', '--json'];
+        const args = ['--json'];
         if (readDataPercent >= 100) args.push('--read-data');
         else if (readDataPercent > 0) args.push(`--read-data-subset=${readDataPercent}%`);
         let summary = null;
-        const r = await rctx.restic(args, { signal, onSpawn: c => { o._child = c; }, onLine: x => { if (x && x.message_type === 'summary') summary = x; } });
+        const r = await runRepositoryCheck(rctx, args, { signal, onSpawn: c => { o._child = c; }, onLine: x => { if (x && x.message_type === 'summary') summary = x; } });
         return { code: r.code, summary, tail: rctx.redact(r.stderrTail) };
       });
       const ok = res.code === 0 && (!res.summary || !res.summary.num_errors);
-      o.results.push({ destinationId: destId, status: ok ? 'succeeded' : 'failed', summary: res.summary, error: ok ? null : { message: res.tail.split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 500) || 'Integrity check failed.' } });
+      o.results.push({ destinationId: destId, status: ok ? 'succeeded' : 'failed', summary: res.summary, error: ok ? null : { message: checkFailureMessage(res.tail, res.code) } });
       await this.link.updateState(s => { s.verification[destId] = { at: nowIso(), ok, readDataPercent, errors: res.summary ? res.summary.num_errors : null }; });
       if (!ok) throw new OpError(`The integrity check of ${dest.name} found problems.`, 502, { kind: 'integrity' });
       return { status: 'succeeded' };
@@ -1532,4 +1562,4 @@ function fetchSshHostKey(host, port, timeoutMs) {
   });
 }
 
-module.exports = { LinkRuntime, OpError, Slots, hostSlots, fetchSshHostKey, uniqueName, PROTECTED_TAG, TERMINAL, b64url, unb64url };
+module.exports = { LinkRuntime, OpError, Slots, hostSlots, fetchSshHostKey, uniqueName, PROTECTED_TAG, TERMINAL, b64url, unb64url, checkFailureMessage, runRepositoryCheck };

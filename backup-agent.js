@@ -714,7 +714,7 @@ function register(app, ctx) {
   }));
 
   // ─── File & application discovery (this server only) ──────────────────────
-  app.get('/api/backup/fs/roots', route(async () => ({ roots: bfs.roots(), mounts: bfs.mounts().map(m => ({ ...m, kind: bfs.classifyMount(m) })) })));
+  app.get('/api/backup/fs/roots', route(async () => ({ roots: bfs.roots(), mounts: bfs.mounts(true).map(m => ({ ...m, kind: bfs.classifyMount(m) })) })));
 
   app.get('/api/backup/fs/list', route(async req => {
     const p = model.absPath(String(req.query.path || (process.platform === 'win32' ? 'C:\\' : '/')), { label: 'Folder' });

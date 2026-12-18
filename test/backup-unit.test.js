@@ -5,11 +5,14 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const net = require('node:net');
 const cron = require('../backup-cron');
 const model = require('../backup-model');
 const { Scheduler } = require('../backup-scheduler');
 const { redactor, classify, hostToSnapshotPath } = require('../backup-engine');
 const bfs = require('../backup-fs');
+const backupRoute = require('../backup-route');
+const { checkFailureMessage, runRepositoryCheck } = require('../backup-runner');
 
 const iso = t => new Date(t).toISOString();
 const MIN = 60_000, HOUR = 3_600_000, DAY = 86_400_000;
@@ -204,6 +207,7 @@ test('model: jobs need sources and existing destinations; retention needs a rule
   const abs = process.platform === 'win32' ? 'C:\\srv' : '/srv';
   assert.throws(() => model.normalizeJob({ name: 'x', destinationIds: ['dst-aaaaaa'], sources: {} }, { destinations: dests }), /Select at least one/);
   assert.throws(() => model.normalizeJob({ name: 'x', destinationIds: ['dst-bbbbbb'], sources: { paths: [abs] } }, { destinations: dests }), /does not exist/);
+  if (process.platform !== 'win32') assert.throws(() => model.normalizeJob({ name: 'x', destinationIds: ['dst-aaaaaa'], sources: { entireFilesystem: true, paths: ['/mnt/usb/photos'] } }, { destinations: dests }), /separate job/);
   assert.throws(() => model.normalizeJob({ name: 'x', destinationIds: ['dst-aaaaaa'], sources: { databases: [{ container: 'db; rm -rf /', engine: 'postgres' }] } }, { destinations: dests }), /container/);
   assert.throws(() => model.normalizeRetention({ mode: 'policy' }), /at least one rule/);
   const sizeOnly = model.normalizeRetention({ mode: 'policy', maxSizeGB: 10 });
@@ -233,11 +237,84 @@ test('engine errors are classified (retryable vs. needs the user)', () => {
   assert.equal(classify(12, '').kind, 'repo_password');
   assert.equal(classify(10, '').kind, 'repo_missing');
   assert.equal(classify(1, 'dial tcp: i/o timeout').retryable, true);
+  assert.equal(classify(1, 'Post request put error: context canceled').kind, 'network');
   assert.equal(classify(1, 'oauth2: "invalid_grant"').kind, 'auth_expired');
   assert.equal(classify(1, 'googleapi: Error 429: userRateLimitExceeded').kind, 'rate_limited');
   assert.equal(classify(1, 'write: no space left on device').kind, 'disk_full');
   assert.equal(classify(1, 'Error 507 Insufficient Storage').kind, 'storage_full');
   assert.equal(classify(1, 'AccessDenied: Access Denied status code: 403').retryable, false);
+});
+
+test('repository check clears a stale lock and retries', async () => {
+  const calls = [];
+  const rctx = { restic: async (args, opts) => {
+    calls.push({ args, opts });
+    return { code: args[0] === 'unlock' || calls.length === 3 ? 0 : 11 };
+  } };
+  const result = await runRepositoryCheck(rctx, ['--json']);
+  assert.equal(result.code, 0);
+  assert.deepEqual(calls.map(c => c.args[0]), ['check', 'unlock', 'check']);
+  assert.equal(calls[0].args[2], '0s');
+  assert.equal(calls[2].args[2], '5m');
+});
+
+test('repository check does not unlock after cancellation or unrelated errors', async () => {
+  for (const [code, aborted] of [[11, true], [1, false]]) {
+    const calls = [];
+    const rctx = { restic: async args => { calls.push(args); return { code }; } };
+    const result = await runRepositoryCheck(rctx, ['--json'], { signal: { aborted } });
+    assert.equal(result.code, code);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('check failure shows the lock error instead of a Seafile range notice', () => {
+  const notice = JSON.stringify({ message_type: 'error', message: 'rclone: NOTICE: encrypted library ignored our request of partial content' });
+  const lock = JSON.stringify({ message_type: 'exit_error', message: 'unable to create lock in backend: repository is already locked by PID 3348974' });
+  const message = checkFailureMessage(`${notice}\n${lock}`, 11);
+  assert.match(message, /repository is already locked/);
+  assert.doesNotMatch(message, /partial content/);
+});
+
+test('required local route fails closed when Caddy is unavailable', async () => {
+  const oldPort = process.env.AGENT_BACKUP_LOCAL_CADDY_PORT;
+  const oldHost = process.env.AGENT_BACKUP_LOCAL_CADDY_HOST;
+  const unused = net.createServer();
+  await new Promise(resolve => unused.listen(0, '127.0.0.1', resolve));
+  const port = unused.address().port;
+  await new Promise(resolve => unused.close(resolve));
+  process.env.AGENT_BACKUP_LOCAL_CADDY_PORT = String(port);
+  delete process.env.AGENT_BACKUP_LOCAL_CADDY_HOST;
+  try {
+    const dest = { id: 'dst-local-test', type: 'seafile', config: { url: 'https://cloud.example.test' }, options: { directRoute: { mode: 'local' } } };
+    await assert.rejects(backupRoute.resolveRoute(dest, { fresh: true }), /required local Caddy route.*unavailable/);
+  } finally {
+    if (oldPort === undefined) delete process.env.AGENT_BACKUP_LOCAL_CADDY_PORT;
+    else process.env.AGENT_BACKUP_LOCAL_CADDY_PORT = oldPort;
+    if (oldHost === undefined) delete process.env.AGENT_BACKUP_LOCAL_CADDY_HOST;
+    else process.env.AGENT_BACKUP_LOCAL_CADDY_HOST = oldHost;
+  }
+});
+
+test('required local proxy forwards only the configured storage hostname', async () => {
+  const upstream = net.createServer(socket => socket.on('data', chunk => socket.write(chunk)));
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = await backupRoute.startProxy({ 'cloud.example.test:443': { address: '127.0.0.1', port: upstream.address().port } }, { strict: true });
+  const u = new URL(proxy.url);
+  const connect = host => new Promise((resolve, reject) => {
+    const socket = net.connect(Number(u.port), '127.0.0.1');
+    let result = '';
+    socket.on('error', reject);
+    socket.on('data', chunk => { result += chunk.toString(); if (result.includes('\r\n\r\n')) { socket.destroy(); resolve(result); } });
+    socket.on('connect', () => socket.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\nProxy-Authorization: Basic ${Buffer.from(`${u.username}:${u.password}`).toString('base64')}\r\n\r\n`));
+  });
+  try {
+    assert.match(await connect('public.example.test'), /403 Forbidden/);
+    assert.match(await connect('cloud.example.test'), /200 Connection Established/);
+  } finally {
+    proxy.close();
+    await new Promise(resolve => upstream.close(resolve));
+  }
 });
 
 test('mount table: virtual and network filesystems are recognised', () => {
@@ -258,7 +335,14 @@ test('mount table: virtual and network filesystems are recognised', () => {
   assert.equal(kinds['/run'], 'virtual');
   assert.equal(kinds['/mnt/nas'], 'network');
   assert.equal(kinds['/mnt/usb drive'], 'disk');
+  assert.equal(bfs.mountedDiskForPath('/mnt/usb drive/dashboard-backups', m)?.mountPoint, '/mnt/usb drive');
+  assert.equal(bfs.mountedDiskForPath('/mnt/usb drive-other/dashboard-backups', m), null);
+  assert.equal(bfs.mountedDiskForPath('/mnt/missing/dashboard-backups', m), null);
   assert.equal(kinds['/var/lib/docker/overlay2/abc/merged'], 'virtual');
+  if (process.platform !== 'win32') {
+    assert.equal(bfs.sourceMountPresent('/mnt/usb drive/photos', m), true);
+    assert.equal(bfs.sourceMountPresent('/mnt/missing/photos', m), false);
+  }
   assert.equal(bfs.detectDbEngine('postgres:16-alpine'), 'postgres');
   assert.equal(bfs.detectDbEngine('mariadb:11'), 'mysql');
   assert.equal(bfs.detectDbEngine('library/mongo:7'), 'mongodb');

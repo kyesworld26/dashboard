@@ -14,6 +14,7 @@
 const path = require('path');
 const crypto = require('crypto');
 const cron = require('./backup-cron');
+const route = require('./backup-route');
 
 class ModelError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; this.expose = true; }
@@ -324,6 +325,11 @@ function normalizeSecrets(type, s = {}) {
 
 const ENCRYPTION_MODES = ['generated', 'passphrase'];
 
+// Direct route to a local copy of the storage address (see backup-route.js).
+function normalizeDirectRoute(value, type) {
+  try { return route.normalizeDirectRoute(value, type); } catch (err) { return bad(err.message); }
+}
+
 function normalizeDestination(input, { existing = null, settings = {} } = {}) {
   if (!input || typeof input !== 'object') bad('Invalid storage connection.');
   const type = existing ? existing.type : str(input.type, { label: 'Storage type', max: 20, required: true });
@@ -341,6 +347,7 @@ function normalizeDestination(input, { existing = null, settings = {} } = {}) {
       uploadKiB: int(o.uploadKiB, { label: 'Upload limit', min: 64, max: 10_000_000, optional: true }),
       downloadKiB: int(o.downloadKiB, { label: 'Download limit', min: 64, max: 10_000_000, optional: true }),
       appendOnly: bool(o.appendOnly),
+      directRoute: normalizeDirectRoute(o.directRoute, type),
     },
     limits: {
       storageLimitGB: num(lim.storageLimitGB, { label: 'Storage limit', min: 0.1, max: 1_000_000, optional: true }),
@@ -429,6 +436,9 @@ function normalizeJob(input, { existing = null, destinations = [], defaultTz = '
   };
   if (!sources.entireFilesystem && !sources.paths.length && !sources.volumes.length && !sources.databases.length) {
     bad('Select at least one file, folder, Docker volume or database to back up.');
+  }
+  if (sources.entireFilesystem && sources.paths.some(p => /^\/(mnt|media)(\/|$)|^\/run\/media(\/|$)/.test(p))) {
+    bad('Mounted-drive files need a separate job with Entire filesystem off, because full-system exclusions would skip them.');
   }
 
   const presets = {};

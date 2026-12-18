@@ -21,11 +21,18 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const model = require('./backup-model');
+const backupFs = require('./backup-fs');
 const { detectTools, minimalEnv } = require('./backup-engine');
 
 class ReceiverError extends Error { constructor(m, status = 400) { super(m); this.status = status; this.expose = true; } }
 
 const procs = new Map(); // receiverId -> { child, stopping, restarts }
+
+function mountAvailable(rec) {
+  if (!rec.requireMount) return true;
+  if (process.platform === 'win32') return fsSync.existsSync(path.parse(rec.storagePath).root);
+  return Boolean(backupFs.mountedDiskForPath(rec.storagePath, backupFs.mounts(true)));
+}
 
 function portFree(port, host) {
   return new Promise(resolve => {
@@ -51,8 +58,25 @@ function receiverDir(link, id) { return path.join(link.dir, 'receivers', id); }
 function start(link, rec, secrets, log) {
   const tools = detectTools();
   if (!tools.rclone.available) { log(`receiver ${rec.id}: rclone missing`); return; }
-  const existing = procs.get(rec.id);
-  if (existing && existing.child && existing.child.exitCode == null) return;
+  const state = procs.get(rec.id) || { restarts: 0 };
+  procs.set(rec.id, state);
+  state.stopping = false;
+  if (rec.requireMount && !state.mountTimer) {
+    state.mountTimer = setInterval(() => {
+      if (state.stopping) return;
+      if (!mountAvailable(rec)) {
+        if (!state.pausedForMount) log(`receiver ${rec.id}: storage drive is not mounted; refusing writes`);
+        state.pausedForMount = true;
+        if (state.child && state.child.exitCode == null) state.child.kill();
+      } else if (state.pausedForMount && (!state.child || state.child.exitCode != null)) {
+        state.pausedForMount = false;
+        start(link, rec, secrets, log);
+      }
+    }, 2000);
+    state.mountTimer.unref?.();
+  }
+  if (!mountAvailable(rec)) { state.pausedForMount = true; log(`receiver ${rec.id}: storage drive is not mounted; waiting to start`); return; }
+  if (state.child && state.child.exitCode == null) return;
   const dir = receiverDir(link, rec.id);
   const args = ['serve', 'restic', rec.storagePath, '--addr', `${rec.listenAddress}:${rec.port}`,
     '--cert', path.join(dir, 'tls', 'cert.pem'), '--key', path.join(dir, 'tls', 'key.pem'),
@@ -60,26 +84,27 @@ function start(link, rec, secrets, log) {
   if (rec.appendOnly) args.push('--append-only');
   // The password is passed through the environment, never the command line.
   const env = minimalEnv({ RCLONE_PASS: secrets.password });
-  const state = existing || { restarts: 0 };
-  state.stopping = false;
+  state.pausedForMount = false;
   state.child = spawn(tools.rclone.path, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   state.child.stderr.on('data', () => {});
   state.startedAt = Date.now();
   state.child.on('exit', code => {
-    if (state.stopping) return;
+    if (state.stopping || state.pausedForMount) return;
     state.restarts++;
     const delay = Math.min(60_000, 2000 * 2 ** Math.min(5, state.restarts));
     log(`receiver ${rec.id} exited (${code}); restarting in ${Math.round(delay / 1000)}s`);
-    setTimeout(() => { if (!state.stopping) start(link, rec, secrets, log); }, delay).unref?.();
+    state.restartTimer = setTimeout(() => { state.restartTimer = null; if (!state.stopping) start(link, rec, secrets, log); }, delay);
+    state.restartTimer.unref?.();
   });
-  procs.set(rec.id, state);
 }
 
 function stop(id) {
   const s = procs.get(id);
   if (!s) return;
   s.stopping = true;
-  try { s.child.kill(); } catch {}
+  if (s.mountTimer) clearInterval(s.mountTimer);
+  if (s.restartTimer) clearTimeout(s.restartTimer);
+  try { s.child?.kill(); } catch {}
   procs.delete(id);
 }
 
@@ -103,6 +128,9 @@ async function create(rt, body, log) {
   if (net.isIP(listenAddress) === 0) throw new ReceiverError('Listen address must be an IP address (0.0.0.0 = all interfaces).');
   if (!(await portFree(port, listenAddress))) throw new ReceiverError(`Port ${port} is already in use on this server.`, 409);
   const storagePath = body.storagePath ? model.absPath(body.storagePath, { label: 'Storage folder', allowRoot: false }) : path.join(receiverDir(rt.link, id), 'repo');
+  const requireMount = body.requireMount === true;
+  if (requireMount && !body.storagePath) throw new ReceiverError('Choose a storage folder on the mounted drive.');
+  if (!mountAvailable({ storagePath, requireMount })) throw new ReceiverError('The storage drive is not mounted. Connect it before creating the receiver.', 409);
   const dir = receiverDir(rt.link, id);
   await fs.mkdir(path.join(dir, 'tls'), { recursive: true, mode: 0o700 });
   await fs.mkdir(storagePath, { recursive: true, mode: 0o700 });
@@ -111,14 +139,17 @@ async function create(rt, body, log) {
   const password = crypto.randomBytes(32).toString('base64url');
   const rec = {
     id, sourceServerId: String(body.sourceServerId || '').slice(0, 36), sourceName: String(body.sourceName || '').slice(0, 100),
-    publicHost, port, listenAddress, storagePath, appendOnly: body.appendOnly !== false, user: `src-${id.slice(4)}`,
+    publicHost, port, listenAddress, storagePath, requireMount, appendOnly: body.appendOnly !== false, user: `src-${id.slice(4)}`,
     createdAt: new Date().toISOString(),
   };
   await rt.link.updateVault(v => { v.receivers[id] = { password }; });
   await rt.link.updateConfig(c => { c.receivers = c.receivers || []; c.receivers.push(rec); });
   start(rt.link, rec, { password }, log);
   await new Promise(r => setTimeout(r, 800));
-  if (!status(id).running) throw new ReceiverError('The backup receiver did not start.', 502);
+  if (!status(id).running) {
+    await remove(rt, id).catch(() => {});
+    throw new ReceiverError('The backup receiver did not start.', 502);
+  }
   const host = net.isIP(publicHost) === 6 ? `[${publicHost}]` : publicHost;
   return { receiver: rec, url: `https://${host}:${port}/`, user: rec.user, password, cacert };
 }
